@@ -1,0 +1,4 @@
+# name	globs	command
+@all	.kaizen-checks CMakeLists.txt CMakePresets.json
+@skip	*.md docs/* spec/*
+cpp	src/* include/* tests/* sim/* examples/* tools/*	cmake --preset gcc && cmake --build --preset gcc --parallel && ctest --preset gcc --output-on-failure && bash tools/test_sim_seeds.sh

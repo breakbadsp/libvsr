@@ -8,7 +8,7 @@ The code shows how. This file says why.
 | Topic | Decision | Reason |
 |-------|----------|--------|
 | Promise | A generic, reusable protocol library with a documented host contract. Not yet a production claim. | The host contract is the difficult part. A learning implementation does not test it. |
-| Language | C++23, GCC and Clang, CMake with Ninja, GoogleTest. | Selected by the owner. Assertions are a library macro (`VSR_ASSERT`) that is always on, because contracts are not available. |
+| Assertions | Library macro (`VSR_ASSERT`) that stays enabled in release builds. | C++23 contracts are not available. |
 | Failure model | Crash and power loss of any number of replicas. Storage is trusted: a completed sync is durable and correct. | An acknowledged operation must survive a power failure of the full cluster. |
 | Durable state | Each replica persists its log, `view`, and `log_view`. It does not use the recovery protocol of the 2012 paper. | The paper's protocol loses all data if all replicas stop together. |
 | Log identity | Each entry holds the checksum of the entry before it. | Equal checksums mean equal log prefixes. Replicas compare logs with one number, and recovery ignores old entries without extra state. This is in the format from the start, because a later addition would break existing files. |
@@ -18,7 +18,6 @@ The code shows how. This file says why.
 | Client path | `Replica::Submit` for a host with its own client protocol. The default client and protocol are optional. | An existing application keeps its gateway. |
 | Determinism | The primary puts a timestamp in each operation. Replicas compare checkpoint checksums and halt on a difference. The simulator compares state after each operation. | The library cannot find a clock read in application code. It can supply the agreed input and detect the result. |
 | Log size | A ring of fixed size, with checkpoints from the application at fixed operation numbers. A replica that is too far behind gets a snapshot. | The log cannot grow without limit, and equal checkpoint positions make checkpoints comparable. |
-| Verification | Deterministic simulation with fault injection, mutation checks of the simulator, a TLA+ model, sanitizers, decoder fuzzing. | See `docs/verification.md`. |
 
 ## Decisions made during the build
 
@@ -48,4 +47,4 @@ Each item names what the current behaviour is.
 - **Incremental snapshots.** A checkpoint writes the full state, and the replica holds one snapshot buffer in memory.
 - **A request queue at the primary.** A request that arrives when the pipeline is full is dropped, and the client sends it again.
 - **128-bit checksums**, a C interface, platforms other than Linux for `vsr_io`, IPv6 and host names.
-- **`mex` integration.** `mex` adapts to libvsr, in the `mex` repository. See `docs/host-contract.md` for the adapter work.
+- **`mex` integration.** `mex` adapts to libvsr in the `mex` repository by mapping each gateway session to a client identifier via `Replica::Submit`. See `docs/host-contract.md`.

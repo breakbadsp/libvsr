@@ -12,3 +12,7 @@ add_executable(vsr_tests
   superblock_test.cpp)
 target_link_libraries(vsr_tests PRIVATE vsr vsr_io vsr_sim_lib vsr_options GTest::gtest GTest::gtest_main)
 add_test(NAME vsr_tests COMMAND vsr_tests)
+
+add_executable(vsr_allocation_test allocation_test.cpp)
+target_link_libraries(vsr_allocation_test PRIVATE vsr vsr_options)
+add_test(NAME vsr_allocation_test COMMAND vsr_allocation_test)
