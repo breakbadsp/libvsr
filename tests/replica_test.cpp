@@ -427,4 +427,211 @@ TEST_F(SingleReplica, SessionsSurviveRestartFromCheckpoint)
   EXPECT_EQ(state_machine_->values_.at("k"), "12");
 }
 
+// After Write returns an error, the replica halts and ignores all subsequent
+// input.
+TEST_F(SingleReplica, HaltsOnWriteErrorAndIgnoresInput)
+{
+  Register(1);
+  ASSERT_EQ(Request(1, 1, "a=1"), "");
+  bus_.replies_.clear();
+  const std::uint64_t op_before = replica_->Op();
+  const std::uint64_t commit_before = replica_->CommitMin();
+
+  storage_.fail_write_ = true;
+  EXPECT_EQ(replica_->Submit(1, 2, sessions_[1], Bytes("a=2")), SubmitResult::Invalid);
+  EXPECT_EQ(replica_->GetStatus(), Status::Halted);
+  EXPECT_EQ(replica_->GetHaltReason(), HaltReason::StorageFault);
+
+  storage_.fail_write_ = false;
+  EXPECT_EQ(replica_->Submit(1, 2, sessions_[1], Bytes("a=2")), SubmitResult::Invalid);
+  replica_->Tick(1000);
+  replica_->OnMessage(Bytes("invalid"));
+  replica_->Flush();
+  EXPECT_EQ(replica_->GetStatus(), Status::Halted);
+  EXPECT_EQ(replica_->Op(), op_before);
+  EXPECT_EQ(replica_->CommitMin(), commit_before);
+  EXPECT_TRUE(bus_.replies_.empty());
+}
+
+// After Sync returns an error, the replica halts without sending a reply and
+// ignores all subsequent input.
+TEST_F(SingleReplica, HaltsOnSyncErrorAndIgnoresInput)
+{
+  Register(1);
+  bus_.replies_.clear();
+  ASSERT_EQ(replica_->Submit(1, 1, sessions_[1], Bytes("a=1")), SubmitResult::Accepted);
+
+  storage_.fail_sync_ = true;
+  replica_->Flush();
+  EXPECT_EQ(replica_->GetStatus(), Status::Halted);
+  EXPECT_EQ(replica_->GetHaltReason(), HaltReason::StorageFault);
+  EXPECT_TRUE(bus_.replies_.empty());
+
+  storage_.fail_sync_ = false;
+  EXPECT_EQ(replica_->Submit(1, 2, sessions_[1], Bytes("a=2")), SubmitResult::Invalid);
+  replica_->Tick(1000);
+  replica_->Flush();
+  EXPECT_EQ(replica_->GetStatus(), Status::Halted);
+  EXPECT_TRUE(bus_.replies_.empty());
+}
+
+// A backup whose checkpoint checksum differs from the primary at the same
+// checkpoint operation halts with HaltReason::Divergence.
+TEST(ReplicaHalt, DivergentCheckpointHaltsBackup)
+{
+  class SaltedSnapshotStateMachine final : public StateMachine
+  {
+  public:
+    explicit SaltedSnapshotStateMachine(char p_salt) noexcept : salt_(p_salt) {}
+
+    [[nodiscard]] std::size_t Execute(const Operation &p_operation,
+                                      std::span<const std::byte> p_body,
+                                      std::span<std::byte> p_reply) override
+    {
+      return inner_.Execute(p_operation, p_body, p_reply);
+    }
+
+    [[nodiscard]] std::expected<std::size_t, std::monostate>
+    Snapshot(std::span<std::byte> p_out) override
+    {
+      if (p_out.empty())
+      {
+        return std::unexpected(std::monostate{});
+      }
+      const auto written = inner_.Snapshot(p_out.subspan(1));
+      if (!written)
+      {
+        return written;
+      }
+      p_out[0] = static_cast<std::byte>(salt_);
+      return *written + 1;
+    }
+
+    [[nodiscard]] bool Restore(std::span<const std::byte> p_snapshot) override
+    {
+      if (p_snapshot.empty())
+      {
+        return false;
+      }
+      return inner_.Restore(p_snapshot.subspan(1));
+    }
+
+  private:
+    char salt_;
+    test::KeyValueStateMachine inner_;
+  };
+
+  struct QueuedPacket
+  {
+    std::uint8_t to_ = 0;
+    std::vector<std::byte> bytes_;
+  };
+
+  class LocalBus final : public MessageBus
+  {
+  public:
+    void SendToReplica(std::uint8_t p_replica, std::span<const std::byte> p_message) override
+    {
+      packets_.push_back(
+          QueuedPacket{p_replica, std::vector<std::byte>{p_message.begin(), p_message.end()}});
+    }
+
+    void SendToClient(std::uint64_t, std::span<const std::byte> p_message) override
+    {
+      const auto decoded = DecodeMessage(p_message);
+      if (decoded && decoded->header_.command_ == Command::Reply && decoded->header_.request_ == 0U)
+      {
+        session_ = decoded->header_.op_;
+      }
+    }
+
+    std::vector<QueuedPacket> packets_;
+    std::uint64_t session_ = 0;
+  };
+
+  Config base = SmallConfig();
+  base.replica_count_ = 2;
+  Config config0 = base;
+  config0.replica_ = 0;
+  Config config1 = base;
+  config1.replica_ = 1;
+
+  test::MemoryStorage storage0{StorageBytes(config0)};
+  test::MemoryStorage storage1{StorageBytes(config1)};
+  ASSERT_TRUE(Format(storage0, config0).has_value());
+  ASSERT_TRUE(Format(storage1, config1).has_value());
+
+  LocalBus bus;
+  SaltedSnapshotStateMachine sm0{'A'};
+  SaltedSnapshotStateMachine sm1{'B'};
+  auto opened0 = Replica::Open(config0, storage0, bus, sm0);
+  auto opened1 = Replica::Open(config1, storage1, bus, sm1);
+  ASSERT_TRUE(opened0.has_value());
+  ASSERT_TRUE(opened1.has_value());
+  std::array<Replica *, 2> replicas{&*opened0, &*opened1};
+
+  auto pump = [&]()
+  {
+    for (int round = 0; round < 32 && !bus.packets_.empty(); ++round)
+    {
+      auto batch = std::move(bus.packets_);
+      bus.packets_.clear();
+      for (const auto &packet : batch)
+      {
+        replicas[packet.to_]->OnMessage(packet.bytes_);
+      }
+      replicas[0]->Flush();
+      replicas[1]->Flush();
+    }
+  };
+
+  // Elect a primary in view 1.
+  for (std::uint64_t tick = 1; tick <= 200; ++tick)
+  {
+    replicas[0]->Tick(tick * 1000);
+    replicas[1]->Tick(tick * 1000);
+    replicas[0]->Flush();
+    replicas[1]->Flush();
+    pump();
+    if (replicas[0]->IsPrimary() || replicas[1]->IsPrimary())
+    {
+      break;
+    }
+  }
+  const std::uint8_t primary_index = replicas[0]->IsPrimary() ? 0 : 1;
+  const std::uint8_t backup_index = primary_index == 0 ? 1 : 0;
+  ASSERT_TRUE(replicas[primary_index]->IsPrimary());
+
+  // Register client 1 and run enough operations to trigger checkpoint_interval_ == 4.
+  ASSERT_EQ(replicas[primary_index]->Submit(1, 0, 0, {}), SubmitResult::Accepted);
+  replicas[primary_index]->Flush();
+  pump();
+  ASSERT_NE(bus.session_, 0U);
+
+  for (std::uint64_t req = 1; req <= 3; ++req)
+  {
+    const std::string body = "k=" + std::to_string(req);
+    ASSERT_EQ(replicas[primary_index]->Submit(1, req, bus.session_, Bytes(body)),
+              SubmitResult::Accepted);
+    replicas[primary_index]->Flush();
+    pump();
+  }
+  // One heartbeat carries the primary's checkpoint checksum to the backup.
+  for (std::uint64_t tick = 201; tick <= 250; ++tick)
+  {
+    replicas[primary_index]->Tick(tick * 1000);
+    replicas[primary_index]->Flush();
+    pump();
+    if (replicas[backup_index]->GetStatus() == Status::Halted)
+    {
+      break;
+    }
+  }
+
+  EXPECT_EQ(replicas[primary_index]->CheckpointOp(), 4U);
+  EXPECT_EQ(replicas[backup_index]->CheckpointOp(), 4U);
+  EXPECT_EQ(replicas[backup_index]->GetStatus(), Status::Halted);
+  EXPECT_EQ(replicas[backup_index]->GetHaltReason(), HaltReason::Divergence);
+}
+
 } // namespace vsr

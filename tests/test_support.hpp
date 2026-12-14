@@ -40,18 +40,28 @@ public:
   [[nodiscard]] std::expected<void, StorageError> Write(std::uint64_t p_offset,
                                                         std::span<const std::byte> p_bytes) override
   {
+    if (fail_write_)
+    {
+      return std::unexpected(StorageError::Io);
+    }
     std::memcpy(bytes_.data() + p_offset, p_bytes.data(), p_bytes.size());
     return {};
   }
 
   [[nodiscard]] std::expected<void, StorageError> Sync() override
   {
+    if (fail_sync_)
+    {
+      return std::unexpected(StorageError::Io);
+    }
     sync_count_ += 1;
     return {};
   }
 
   std::vector<std::byte> bytes_;
   std::uint64_t sync_count_ = 0;
+  bool fail_write_ = false;
+  bool fail_sync_ = false;
 };
 
 struct SentReply
